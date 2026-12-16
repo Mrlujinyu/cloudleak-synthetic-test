@@ -1,0 +1,30 @@
+name: Publish CloudLeak synthetic image
+on: workflow_dispatch
+permissions:
+  packages: write
+jobs:
+  publish:
+    if: github.repository == 'Mrlujinyu/cloudleak-synthetic-test' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Build inert samples from scratch
+        run: |
+          mkdir fixture
+          cd fixture
+          printf '%s\n' 'APP_MODE=demo' 'APP_PORT=8080' > normal.env
+          printf '%s\n' '# CloudLeak inert test fixture for ghcr_images. Not issued. No secret key.' 'AWS_ACCESS_KEY_ID=AKIAT8L4N2Q7J9M5X3V6' > synthetic.env
+          cat > Dockerfile <<'EOF'
+          FROM scratch
+          LABEL org.opencontainers.image.source="https://github.com/Mrlujinyu/cloudleak-synthetic-test"
+          LABEL org.opencontainers.image.description="Inert test fixture. No executable or real credentials."
+          COPY normal.env synthetic.env /demo/
+          EOF
+          docker build --provenance=false -t ghcr.io/mrlujinyu/cloudleak-synthetic-test:demo-20261216 .
+      - name: Publish test image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push ghcr.io/mrlujinyu/cloudleak-synthetic-test:demo-20261216
+          docker logout ghcr.io
