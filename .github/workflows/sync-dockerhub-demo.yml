@@ -1,42 +1,94 @@
-name: CloudLeak Docker Hub preflight
+name: CloudLeak Docker Hub sync
 on:
   workflow_dispatch:
-permissions: {}
+  schedule:
+    - cron: '17 */6 * * *'
+permissions:
+  id-token: write
+concurrency:
+  group: cloudleak-docker-demo
+  cancel-in-progress: false
 jobs:
-  verify:
+  deliver:
     if: github.repository == 'Mrlujinyu/cloudleak-synthetic-test' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      IMAGE: lujinyu123/cloudleak-synthetic-test
-      TAG: demo-20261216-online
-      PIN: sha256:d9f466ffc65062018edab13dd4c657fbd044153396eb358ba2736f413e0dd01d
+      DEST: ${{ vars.CLOUDLEAK_DOCKER_ORIGIN }}
     steps:
-      - name: Pull the pinned public demo without running it
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker pull --platform linux/amd64 "$IMAGE@$PIN"
-          docker tag "$IMAGE@$PIN" "$IMAGE:$TAG"
-          docker image save -o "$RUNNER_TEMP/$TAG.demo.tar" "$IMAGE:$TAG"
-      - name: Check the package for CloudLeak (no upload)
+      - name: Verify public demo images and deliver the snapshot
         shell: python
         run: |
-          import json, os, pathlib, tarfile
-          tag = os.environ['TAG']
-          ref = os.environ['IMAGE'] + ':' + tag
-          path = pathlib.Path(os.environ['RUNNER_TEMP']) / (tag + '.demo.tar')
-          if not 0 < path.stat().st_size <= 33554432:
-              raise ValueError('Archive must be at most 32 MiB')
-          with tarfile.open(path) as archive:
-              entry, = json.load(archive.extractfile('manifest.json'))
-              if not {ref, 'docker.io/' + ref}.intersection(entry.get('RepoTags') or []):
-                  raise ValueError('Unexpected test repository or tag')
-              if not entry['Layers']:
-                  raise ValueError('No layers')
-              for name in [entry['Config'], *entry['Layers']]:
-                  if not archive.getmember(name).isfile():
-                      raise ValueError('Missing config or layer')
-          print('Preflight passed. No upload performed.')
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-              print(f'Validated {ref} ({path.stat().st_size} bytes). No upload performed.', file=f)
+          import base64, hashlib, json, os, re, urllib.request as http
+          from urllib.parse import urlencode
+          repo = 'lujinyu123/cloudleak-synthetic-test'
+          origin = os.getenv('DEST', '').rstrip('/')
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          def check(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          class SecureRedirect(http.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  check(newurl.startswith('https://') and req.get_method() == 'GET', 'invalid redirect')
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          opener = http.build_opener(SecureRedirect)
+          def get(url, token='', body=None):
+              req = http.Request(url, data=body)
+              if token:
+                  req.add_unredirected_header('Authorization', 'Bearer ' + token)
+              if body:
+                  req.add_header('Content-Type', 'application/json')
+              if '/manifests/' in url:
+                  req.add_header('Accept','application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json')
+              with opener.open(req, timeout=25) as res:
+                  data = res.read(2097153)
+              check(len(data) <= 2097152,'oversized demo object')
+              return data
+          if origin:
+              check(sha(origin.encode()) == 'b85597e3518aab2377261b969c9eef4979ac3b93064c37ba2a0bffedbafd0d10', 'unexpected cloud origin')
+          tags = json.loads(get('https://hub.docker.com/v2/namespaces/' + repo + '/tags?page_size=100'))
+          check(not tags.get('next'), 'review demo repository size')
+          access = json.loads(get('https://auth.docker.io/token?' + urlencode(dict(service='registry.docker.io', scope='repository:'+repo+':pull'))))['token']
+          root = 'https://registry-1.docker.io/v2/' + repo + '/'
+          out = dict(repo=repo, tags=[], blobs={})
+          def obj(kind, digest):
+              check(re.fullmatch('sha256:[0-9a-f]{64}',digest), 'invalid digest')
+              raw = get(root + kind + '/' + digest, access)
+              check('sha256:' + sha(raw) == digest, 'digest changed')
+              return raw
+          def b64(data):
+              return base64.b64encode(data).decode('ascii')
+          for tag in tags['results']:
+              name = tag['name']
+              if not re.fullmatch('demo-[A-Za-z0-9._-]{1,64}',name):
+                  continue
+              check(len(out['tags']) < 16,'too many demo tags')
+              print('Checking',name,flush=True)
+              digest = tag.get('digest') or tag['images'][0]['digest']
+              raw = obj('manifests',digest)
+              manifest = json.loads(raw)
+              check(1 <= len(manifest['layers']) <= 4,'expected a small single-platform demo')
+              for d in [manifest['config'], *manifest['layers']]:
+                  key = d['digest']
+                  if key not in out['blobs']:
+                      check(0 < d['size'] <= 2097152, 'demo object too large')
+                      data = base64.b64decode(d['data'],validate=True) if d.get('data') else obj('blobs',key)
+                      check('sha256:'+sha(data) == key and len(data) == d['size'], 'size or hash mismatch')
+                      out['blobs'][key] = b64(data)
+              out['tags'].append(dict(tag=name, digest=digest, updated=tag['last_updated'], manifest=b64(raw)))
+              check(sum(map(len,out['blobs'].values())) <= 7340032,'demo data limit')
+          check(out['tags'], 'no demo tags')
+          body = json.dumps(out,sort_keys=True,separators=(',',':')).encode()
+          check(len(body) <= 8388608,'demo snapshot limit')
+          print('Verified',len(out['tags']),'tags and',len(out['blobs']),'unique objects')
+          if not origin:
+              raise SystemExit('No receiver configured. No upload performed.')
+          aud = 'cloudleak-docker-' + sha(body)
+          oidc = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&' + urlencode({'audience':aud})
+          proof = json.loads(get(oidc,os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']))['value']
+          result = json.loads(get(origin + '/api/integrations/owned-docker-demo',proof,body))
+          check(result['sha256'] == sha(body), 'missing cloud receipt')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('Verified by cloud:',result['tags'],'tags,',result['objects'],'objects,',result['new'],'new objects.',file=f)
+          print('Cloud receipt verified',result['sha256'])
