@@ -47,7 +47,7 @@ jobs:
               return data
           if origin:
               check(sha(origin.encode()) == 'b85597e3518aab2377261b969c9eef4979ac3b93064c37ba2a0bffedbafd0d10', 'unexpected cloud origin')
-          tags = json.loads(get('https://hub.docker.com/v2/namespaces/' + repo + '/tags?page_size=100'))
+          tags = json.loads(get('https://hub.docker.com/v2/repositories/' + repo + '/tags/?page_size=100'))
           check(not tags.get('next'), 'review demo repository size')
           access = json.loads(get('https://auth.docker.io/token?' + urlencode(dict(service='registry.docker.io', scope='repository:'+repo+':pull'))))['token']
           root = 'https://registry-1.docker.io/v2/' + repo + '/'
