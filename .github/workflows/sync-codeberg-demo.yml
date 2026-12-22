@@ -1,0 +1,75 @@
+name: CloudLeak Codeberg demo sync
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 */6 * * *'
+permissions:
+  id-token: write
+concurrency:
+  group: cloudleak-owned-codeberg
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'Mrlujinyu/cloudleak-synthetic-test' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      DEST: ${{ vars.CLOUDLEAK_CODEBERG_ORIGIN }}
+    steps:
+      - name: Verify and deliver two synthetic fixtures from main
+        shell: python
+        run: |
+          import base64, hashlib, json, os, re, urllib.request as http
+          from urllib.parse import urlencode
+          from datetime import datetime, timezone
+          repo = 'Mrlujinyu/cloudleak-synthetic-test'
+          names = ('codeberg-acceptance.env', 'codeberg-normal.env')
+          base = 'https://codeberg.org/api/v1/repos/' + repo
+          origin = os.getenv('DEST','').rstrip('/')
+          def require(value):
+              if not value:
+                  raise ValueError('Codeberg demo validation failed')
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+          class NoRedirect(http.HTTPRedirectHandler):
+              def redirect_request(self,*args):
+                  return None
+          def request(url,token=None,data=None):
+              req = http.Request(url,data=data,headers={'User-Agent':'CloudLeak-owned-fixture-sync/1.0 ('+repo+')','Accept':'application/json'})
+              if token:
+                  req.add_unredirected_header('Authorization','Bearer '+token)
+              if data:
+                  req.add_header('Content-Type','application/json')
+              with http.build_opener(NoRedirect).open(req,timeout=25) as res:
+                  raw = res.read(131073)
+                  require(len(raw)<=131072 and res.status==200)
+                  return json.loads(raw)
+          require(sha(origin.encode())=='b85597e3518aab2377261b969c9eef4979ac3b93064c37ba2a0bffedbafd0d10')
+          print('Checking the demo branch',flush=True)
+          branch = request(base+'/branches/main')
+          require(branch['name']=='main')
+          commit = branch['commit']
+          rev = commit['id']
+          require(re.fullmatch('[0-9a-f]{40}',rev))
+          stamp = datetime.fromisoformat(commit['timestamp'])
+          require(stamp.tzinfo and stamp <= datetime.now(timezone.utc))
+          files = {}
+          for name in names:
+              entry = request(base+'/contents/'+name+'?ref='+rev)
+              require(entry['type']=='file' and entry['path']==name and entry['encoding']=='base64')
+              data = base64.b64decode(''.join(entry['content'].split()),validate=True)
+              require(0<len(data)<=16384 and entry['size']==len(data) and b'\0' not in data)
+              data.decode('utf8')
+              files[name]=dict(content=base64.b64encode(data).decode('ascii'),sha256=sha(data))
+          print('Verified two files at',rev[:10],flush=True)
+          payload = dict(repo=repo,branch='main',revision=rev,committed=stamp.isoformat(),files=files)
+          body = json.dumps(payload,sort_keys=True,separators=(',',':')).encode()
+          aud = 'cloudleak-codeberg-'+sha(body)
+          oidc = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&'+urlencode({'audience':aud})
+          proof = request(oidc,os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
+          receipt = request(origin+'/api/integrations/owned-codeberg-demo',proof,body)
+          require(receipt['sha256']==sha(body) and receipt['revision']==rev and receipt['files']==2)
+          summary = f"Cloud receipt confirmed for {rev[:10]} on main. Verified 2 files, {receipt['new']} new objects."
+          print(summary)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as stream:
+              print(summary,file=stream)
