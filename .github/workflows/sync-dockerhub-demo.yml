@@ -1,0 +1,42 @@
+name: CloudLeak Docker Hub preflight
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'Mrlujinyu/cloudleak-synthetic-test' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      IMAGE: lujinyu123/cloudleak-synthetic-test
+      TAG: demo-20261216-online
+      PIN: sha256:d9f466ffc65062018edab13dd4c657fbd044153396eb358ba2736f413e0dd01d
+    steps:
+      - name: Pull the pinned public demo without running it
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$IMAGE@$PIN"
+          docker tag "$IMAGE@$PIN" "$IMAGE:$TAG"
+          docker image save -o "$RUNNER_TEMP/$TAG.demo.tar" "$IMAGE:$TAG"
+      - name: Check the package for CloudLeak (no upload)
+        shell: python
+        run: |
+          import json, os, pathlib, tarfile
+          tag = os.environ['TAG']
+          ref = os.environ['IMAGE'] + ':' + tag
+          path = pathlib.Path(os.environ['RUNNER_TEMP']) / (tag + '.demo.tar')
+          if not 0 < path.stat().st_size <= 33554432:
+              raise ValueError('Archive must be at most 32 MiB')
+          with tarfile.open(path) as archive:
+              entry, = json.load(archive.extractfile('manifest.json'))
+              if not {ref, 'docker.io/' + ref}.intersection(entry.get('RepoTags') or []):
+                  raise ValueError('Unexpected test repository or tag')
+              if not entry['Layers']:
+                  raise ValueError('No layers')
+              for name in [entry['Config'], *entry['Layers']]:
+                  if not archive.getmember(name).isfile():
+                      raise ValueError('Missing config or layer')
+          print('Preflight passed. No upload performed.')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              print(f'Validated {ref} ({path.stat().st_size} bytes). No upload performed.', file=f)
